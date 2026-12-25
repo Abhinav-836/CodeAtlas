@@ -1,6 +1,6 @@
 """
-LLM client for CodeAtlas: Google Gemini first (when GEMINI_API_KEY is set),
-Ollama as the backup, or the only provider without a key.
+LLM client for CodeAtlas. Tries Groq, then Google Gemini (each only when its
+key is set), then Ollama.
 Handles sync, async, and streaming AI responses.
 """
 
@@ -8,7 +8,7 @@ import asyncio
 import json
 import logging
 import os
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Callable, Dict, List, NamedTuple, Optional
 
 import aiohttp
 import requests
@@ -18,24 +18,36 @@ from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-GEMINI_TIMEOUT = 40
+HOSTED_TIMEOUT = 40
 
 
-def _gemini_body(prompt: str, system_message: Optional[str], temperature: float, model: str) -> Dict[str, Any]:
-    config: Dict[str, Any] = {"temperature": temperature, "maxOutputTokens": 2048}
-    # Long thinking makes a short summary take a minute.
-    if model.startswith("gemini-2.5-flash"):
-        config["thinkingConfig"] = {"thinkingBudget": 0}
-    elif not model.startswith("gemini-2"):
-        config["thinkingConfig"] = {"thinkingLevel": "low"}
+class HostedModel(NamedTuple):
+    """One request to a hosted model: where to send it and how to read the reply."""
+
+    name: str
+    url: str
+    headers: Dict[str, str]
+    body: Dict[str, Any]
+    read: Callable[[Dict[str, Any]], str]
+
+
+def _groq_text(data: Dict[str, Any]) -> str:
+    choices = data.get("choices") or [{}]
+    return ((choices[0].get("message") or {}).get("content") or "").strip()
+
+
+def _groq_model(model: str, messages: List[Dict[str, str]], temperature: float) -> HostedModel:
     body: Dict[str, Any] = {
-        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": config,
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_completion_tokens": 2048,
     }
-    if system_message:
-        body["systemInstruction"] = {"parts": [{"text": system_message}]}
-    return body
+    if "gpt-oss" in model:
+        body["reasoning_effort"] = "low"  # a short summary doesn't need long thinking
+    return HostedModel(model, GROQ_URL, {"Authorization": f"Bearer {settings.GROQ_API_KEY}"}, body, _groq_text)
 
 
 def _gemini_text(data: Dict[str, Any]) -> str:
@@ -44,18 +56,23 @@ def _gemini_text(data: Dict[str, Any]) -> str:
     return "".join(p.get("text", "") for p in parts).strip()
 
 
-def _gemini_models() -> List[str]:
-    """The main model, then the lighter one for when it is busy."""
-    return list(dict.fromkeys(m for m in (settings.GEMINI_MODEL, settings.GEMINI_BACKUP_MODEL) if m))
-
-
-def _gemini_headers() -> Dict[str, str]:
-    # In a header, never the URL, so the key can't end up in request logs.
-    return {"x-goog-api-key": settings.GEMINI_API_KEY}
+def _gemini_model(model: str, prompt: str, system_message: Optional[str], temperature: float) -> HostedModel:
+    config: Dict[str, Any] = {"temperature": temperature, "maxOutputTokens": 2048}
+    if model.startswith("gemini-2.5-flash"):
+        config["thinkingConfig"] = {"thinkingBudget": 0}
+    elif not model.startswith("gemini-2"):
+        config["thinkingConfig"] = {"thinkingLevel": "low"}
+    body: Dict[str, Any] = {"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": config}
+    if system_message:
+        body["systemInstruction"] = {"parts": [{"text": system_message}]}
+    # The key goes in a header, never the URL, so it can't end up in request logs.
+    return HostedModel(
+        model, f"{GEMINI_URL}/{model}:generateContent", {"x-goog-api-key": settings.GEMINI_API_KEY}, body, _gemini_text
+    )
 
 
 class LLMClient:
-    """Gemini + Ollama client for CodeAtlas."""
+    """Groq, Gemini and Ollama client for CodeAtlas."""
 
     def __init__(self) -> None:
         self.base_url = settings.OLLAMA_BASE_URL or "http://localhost:11434"
@@ -78,51 +95,53 @@ class LLMClient:
         messages.append({"role": "user", "content": prompt})
         return messages
 
-    # ── Gemini ─────────────────────────────────────────────────────
-    def _gemini(self, prompt: str, **kwargs) -> Optional[str]:
-        if not settings.GEMINI_API_KEY:
-            return None
-        for model in _gemini_models():
+    # ── Hosted models (Groq, Gemini) ───────────────────────────────
+    def _hosted(self, prompt: str, **kwargs) -> List[HostedModel]:
+        """Models to try, best first. Each provider's lighter model covers for a busy main one."""
+        system_message = kwargs.get("system_message")
+        temperature = kwargs.get("temperature", 0.3)
+        attempts: List[HostedModel] = []
+        if settings.GROQ_API_KEY:
+            messages = self._prepare_messages(prompt, system_message)
+            for model in dict.fromkeys(m for m in (settings.GROQ_MODEL, settings.GROQ_BACKUP_MODEL) if m):
+                attempts.append(_groq_model(model, messages, temperature))
+        if settings.GEMINI_API_KEY:
+            for model in dict.fromkeys(m for m in (settings.GEMINI_MODEL, settings.GEMINI_BACKUP_MODEL) if m):
+                attempts.append(_gemini_model(model, prompt, system_message, temperature))
+        return attempts
+
+    def _call_hosted(self, prompt: str, **kwargs) -> Optional[str]:
+        for m in self._hosted(prompt, **kwargs):
             try:
-                response = requests.post(
-                    f"{GEMINI_URL}/{model}:generateContent",
-                    headers=_gemini_headers(),
-                    json=_gemini_body(prompt, kwargs.get("system_message"), kwargs.get("temperature", 0.3), model),
-                    timeout=GEMINI_TIMEOUT,
-                )
-                text = _gemini_text(response.json()) if response.status_code == 200 else ""
+                response = requests.post(m.url, headers=m.headers, json=m.body, timeout=HOSTED_TIMEOUT)
+                text = m.read(response.json()) if response.status_code == 200 else ""
                 if text:
                     return text
-                logger.error("Gemini %s: %s - %s", model, response.status_code, response.text[:300])
+                logger.error("%s: %s - %s", m.name, response.status_code, response.text[:300])
             except Exception as e:
-                logger.error("Gemini %s failed: %s", model, type(e).__name__)
+                logger.error("%s failed: %s", m.name, type(e).__name__)
         return None
 
-    async def _gemini_async(self, prompt: str, **kwargs) -> Optional[Dict[str, Any]]:
-        if not settings.GEMINI_API_KEY:
-            return None
-        for model in _gemini_models():
+    async def _call_hosted_async(self, prompt: str, **kwargs) -> Optional[Dict[str, Any]]:
+        for m in self._hosted(prompt, **kwargs):
             try:
                 async with aiohttp.ClientSession() as session:
                     async with session.post(
-                        f"{GEMINI_URL}/{model}:generateContent",
-                        headers=_gemini_headers(),
-                        json=_gemini_body(prompt, kwargs.get("system_message"), kwargs.get("temperature", 0.3), model),
-                        timeout=aiohttp.ClientTimeout(total=GEMINI_TIMEOUT),
+                        m.url, headers=m.headers, json=m.body, timeout=aiohttp.ClientTimeout(total=HOSTED_TIMEOUT)
                     ) as response:
-                        text = _gemini_text(await response.json()) if response.status == 200 else ""
+                        text = m.read(await response.json()) if response.status == 200 else ""
                         if text:
-                            return {"success": True, "content": text, "model": model}
-                        logger.error("Gemini %s: %s - %s", model, response.status, (await response.text())[:300])
+                            return {"success": True, "content": text, "model": m.name}
+                        logger.error("%s: %s - %s", m.name, response.status, (await response.text())[:300])
             except Exception as e:
-                logger.error("Gemini %s failed: %s", model, type(e).__name__)
+                logger.error("%s failed: %s", m.name, type(e).__name__)
         return None
 
     # ── Synchronous ────────────────────────────────────────────────
     def call(self, prompt: str, **kwargs) -> str:
         if take_ai_call():
             return self._get_fallback_response(prompt)
-        text = self._gemini(prompt, **kwargs)
+        text = self._call_hosted(prompt, **kwargs)
         if text:
             return text
         try:
@@ -158,9 +177,9 @@ class LLMClient:
         limited = take_ai_call()
         if limited:
             return {"success": False, "error": limited, "content": limited}
-        gemini = await self._gemini_async(prompt, **kwargs)
-        if gemini:
-            return gemini
+        hosted = await self._call_hosted_async(prompt, **kwargs)
+        if hosted:
+            return hosted
         try:
             messages = self._prepare_messages(prompt, kwargs.get("system_message"))
             async with aiohttp.ClientSession() as session:

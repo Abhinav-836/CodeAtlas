@@ -46,7 +46,13 @@ class Settings:
     PORT = int(os.getenv("PORT", "8000"))
     CLEANUP_ON_STARTUP = os.getenv("CLEANUP_ON_STARTUP", "true").lower() == "true"
 
-    # Google Gemini: writes the AI summary when a key is set, Ollama is the backup
+    # Groq (console.groq.com) writes the AI summary when its key is set. Both
+    # spellings work: the key on Render is saved as GROK_API_KEY.
+    GROQ_API_KEY = (os.getenv("GROQ_API_KEY") or os.getenv("GROK_API_KEY") or "").strip()
+    GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
+    GROQ_BACKUP_MODEL = os.getenv("GROQ_BACKUP_MODEL", "openai/gpt-oss-20b")
+
+    # Google Gemini: optional second provider. Ollama is the last one tried.
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
     GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
     GEMINI_BACKUP_MODEL = os.getenv("GEMINI_BACKUP_MODEL", "gemini-3.1-flash-lite")
