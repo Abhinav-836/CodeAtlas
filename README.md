@@ -10,7 +10,7 @@ Point CodeAtlas at a GitHub repo or a ZIP of your project and get a report back:
 |---|---|
 | **Frontend** | Next.js 16 (App Router), React 19, Tailwind CSS 4 — deployed on Vercel |
 | **Backend** | Python, FastAPI, async SQLAlchemy, background task queue — deployed on Render |
-| **AI** | Ollama, local or Ollama Cloud (default model `gpt-oss:120b-cloud`) |
+| **AI** | Google Gemini when `GEMINI_API_KEY` is set; Ollama (local or Cloud) as the backup or the only provider |
 
 ## How it works
 
@@ -23,7 +23,7 @@ GitHub URL or .zip
        complexity ─ Python AST, tree-sitter for JavaScript / TypeScript
        metrics ─ files, lines, functions, classes, complexity, languages
        architecture ─ groups files into layers by convention
-       AI summary ─ Ollama
+       AI summary ─ Gemini, then Ollama
   ─► overall risk score ─► report saved ─► download as JSON / Markdown / HTML / PDF
 ```
 
@@ -43,7 +43,7 @@ The frontend polls the task's status and shows live progress until the report is
 - **Use on another device** — no accounts: your reports belong to a secret key in your browser. Copy the key to another device to see the same reports (and optionally move that browser's reports across)
 - **CLI** — `codeatlas analyze` and `codeatlas export` for running it without the web UI
 
-Not implemented yet: embedding-based semantic code search, and LLM providers other than Ollama.
+Not implemented yet: embedding-based semantic code search, and LLM providers other than Gemini and Ollama.
 
 ## Run locally
 
@@ -93,6 +93,8 @@ Read from `backend/.env`.
 
 | Variable | Default | Notes |
 |---|---|---|
+| `GEMINI_API_KEY` | — | Free key from Google AI Studio. When set, Gemini writes the summaries |
+| `GEMINI_MODEL` | `gemini-3.5-flash` | `GEMINI_BACKUP_MODEL` (`gemini-3.1-flash-lite`) is tried when it is busy |
 | `OLLAMA_BASE_URL` | `http://localhost:11434` | |
 | `OLLAMA_API_KEY` | — | Needed for Ollama Cloud models; sent automatically when set |
 | `LLM_MODEL` | `gpt-oss:120b-cloud` | Can also be switched at runtime via `POST /api/ai/models/switch` |

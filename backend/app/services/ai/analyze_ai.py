@@ -62,7 +62,7 @@ Analysis:
         if response.get("success"):
             analysis_result["ai_insights"] = {
                 "summary": _repair_markdown(response["content"]),
-                "model": llm_client.model,
+                "model": response.get("model", llm_client.model),
             }
         else:
             analysis_result["ai_insights"] = {

@@ -44,14 +44,15 @@ export default function Privacy() {
 
       <h2>The AI summary</h2>
       <p>
-        The summary is written by an AI model hosted by Ollama. It receives only the scan&rsquo;s numbers (counts,
+        The summary is written by Google&rsquo;s Gemini API, or by an AI model hosted by Ollama if Gemini is
+        unavailable. It receives only the scan&rsquo;s numbers (counts,
         risk level, languages) and up to three file names, never your source code or the secrets themselves.
       </p>
 
       <h2>Who else handles it</h2>
       <ul>
         <li>Render runs the server, Vercel hosts the website, and Neon hosts the database.</li>
-        <li>Ollama writes the AI summary from the numbers above.</li>
+        <li>Google (Gemini API) writes the AI summary from the numbers above, with Ollama as a backup.</li>
         <li>GitHub serves the repositories you ask us to clone.</li>
       </ul>
 
